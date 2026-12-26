@@ -1,0 +1,201 @@
+package com.ps4.oyuncevirici
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var projectionManager: MediaProjectionManager
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var overlayView: TextView? = null
+    private lateinit var windowManager: WindowManager
+    private lateinit var translator: Translator
+    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val handler = Handler(Looper.getMainLooper())
+    private var isCapturing = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.TURKISH)
+            .build()
+        translator = Translation.getClient(options)
+
+        val statusText = TextView(this).apply {
+            text = "Çeviri modeli hazırlanıyor (İngilizce -> Türkçe)..."
+            textSize = 16f
+            setPadding(32, 32, 32, 32)
+        }
+
+        val startBtn = Button(this).apply {
+            text = "Ekran Çevirisini Başlat"
+            isEnabled = false
+            setOnClickListener { checkPermissionsAndStart() }
+        }
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(statusText)
+            addView(startBtn)
+        }
+        setContentView(layout)
+
+        val conditions = DownloadConditions.Builder().build()
+        translator.downloadModelIfNeeded(conditions)
+            .addOnSuccessListener {
+                statusText.text = "Model Hazır! Oyunu açıp çeviriyi başlatabilirsin."
+                startBtn.isEnabled = true
+            }
+            .addOnFailureListener {
+                statusText.text = "Model indirilemedi. İnternet bağlantını kontrol et."
+            }
+    }
+
+    private fun checkPermissionsAndStart() {
+        if (!Settings.canDrawOverlays(this)) {
+            val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            startActivity(intent)
+            Toast.makeText(this, "Lütfen 'Üstte Göster' iznini açıp tekrar basın.", Toast.LENGTH_LONG).show()
+            return
+        }
+        startActivityForResult(projectionManager.createScreenCaptureIntent(), 1001)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 1001 && resultCode == Activity.RESULT_OK && data != null) {
+            showOverlay()
+            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+            startScreenCapture()
+            moveTaskToBack(true)
+        }
+    }
+
+    private fun showOverlay() {
+        if (overlayView != null) return
+        overlayView = TextView(this).apply {
+            text = "Çeviri bekleniyor..."
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#B3000000"))
+            textSize = 18f
+            setPadding(24, 16, 24, 16)
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM
+            y = 120
+        }
+        windowManager.addView(overlayView, params)
+    }
+
+    private fun startScreenCapture() {
+        val metrics = resources.displayMetrics
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "ScreenCapture", width, height, density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface, null, null
+        )
+
+        isCapturing = true
+        handler.post(captureRunnable)
+    }
+
+    private val captureRunnable = object : Runnable {
+        override fun run() {
+            if (!isCapturing) return
+            val image = imageReader?.acquireLatestImage()
+            if (image != null) {
+                val planes = image.planes
+                val buffer = planes[0].buffer
+                val pixelStride = planes[0].pixelStride
+                val rowStride = planes[0].rowStride
+                val rowPadding = rowStride - pixelStride * image.width
+
+                val bitmap = Bitmap.createBitmap(
+                    image.width + rowPadding / pixelStride,
+                    image.height,
+                    Bitmap.Config.ARGB_8888
+                )
+                bitmap.copyPixelsFromBuffer(buffer)
+                image.close()
+
+                val cropY = (bitmap.height * 0.65).toInt()
+                val cropHeight = bitmap.height - cropY
+                val croppedBitmap = Bitmap.createBitmap(bitmap, 0, cropY, bitmap.width, cropHeight)
+
+                processImage(croppedBitmap)
+            }
+            handler.postDelayed(this, 1500)
+        }
+    }
+
+    private fun processImage(bitmap: Bitmap) {
+        val inputImage = InputImage.fromBitmap(bitmap, 0)
+        recognizer.process(inputImage)
+            .addOnSuccessListener { visionText ->
+                val detected = visionText.text.trim()
+                if (detected.isNotEmpty()) {
+                    translator.translate(detected)
+                        .addOnSuccessListener { translated ->
+                            overlayView?.text = translated
+                        }
+                }
+            }
+    }
+
+    override fun onDestroy() {
+        isCapturing = false
+        virtualDisplay?.release()
+        mediaProjection?.stop()
+        overlayView?.let { windowManager.removeView(it) }
+        super.onDestroy()
+    }
+}
